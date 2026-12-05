@@ -24,3 +24,4 @@ footer{max-width:860px;margin:0 auto;padding:18px;color:#777;font-size:13px;bord
 .err{color:#a11212;font-size:14px;min-height:20px}
 .lang{font-size:14px}
 ul.steps{padding-left:20px}
+[hidden]{display:none!important}

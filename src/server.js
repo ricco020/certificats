@@ -2,12 +2,28 @@ import express from 'express';
 import crypto from 'node:crypto';
 import {PDFDocument, StandardFonts, rgb, degrees} from 'pdf-lib';
 import JSZip from 'jszip';
+import fs from 'node:fs';
 
 const app = express();
 const base = process.env.BASE_URL || 'http://localhost:3146';
 const key = process.env.STRIPE_SECRET_KEY;
 const PORT = process.env.PORT || 3146;
 const MAX_NAMES = 200;
+const SAMPLE = 10, PACK_LOTS = 5;
+const DATA = process.env.DATA_DIR || 'data';
+fs.mkdirSync(DATA, {recursive: true});
+const BOT = /bot|crawl|spider|slurp|curl|wget|python|httpx|headless|monitor|preview|facebookexternal|go-http/i;
+// Journal de mesure : une ligne JSON par evenement (visit, csv_import, preview, checkout, download).
+function ev(e, req, extra) {
+  const ua = String(req.get('user-agent') || '');
+  let ref = ''; try { ref = new URL(req.get('referer') || '').hostname; } catch {}
+  const row = {t: new Date().toISOString(), e, bot: BOT.test(ua) ? 1 : 0, src: clean(req.query.src || req.body?.src || '', 60), ref, ...extra};
+  fs.appendFile(DATA + '/events.jsonl', JSON.stringify(row) + '\n', () => {});
+  console.log('[ev] ' + JSON.stringify(row));
+}
+const packFile = DATA + '/packs.json';
+const loadPacks = () => { try { return JSON.parse(fs.readFileSync(packFile, 'utf8')); } catch { return {}; } };
+const savePacks = o => fs.writeFileSync(packFile, JSON.stringify(o));
 app.disable('x-powered-by');
 app.use(express.json({limit: '512kb'}));
 app.use(express.static('public'));
@@ -89,12 +105,13 @@ app.post('/api/preview', async (req, res) => {
   try {
     const {lang, event, date, organizer, names} = getPayload(req);
     const doc = await PDFDocument.create();
-    for (const name of names.slice(0, 3)) {
+    for (const name of names.slice(0, SAMPLE)) {
       const one = await PDFDocument.create();
       await certPage(one, {event, date, organizer, name, watermark: true, lang});
       const [p] = await doc.copyPages(one, [0]);
       doc.addPage(p);
     }
+    ev('preview', req, {n: names.length, lang});
     res.set({'Content-Type': 'application/pdf', 'Content-Disposition': 'inline; filename="apercu.pdf"', 'Cache-Control': 'no-store'}).send(Buffer.from(await doc.save()));
   } catch (e) { res.status(400).json({error: e.message}); }
 });
@@ -103,7 +120,7 @@ app.post('/api/checkout', async (req, res) => {
   try {
     if (process.env.ENABLE_CHECKOUT !== '1' || !key) throw new Error('Checkout is unavailable.');
     const {lang, event, date, organizer, names} = getPayload(req);
-    const plan = req.body.plan === 'month' ? 'month' : 'lot';
+    const plan = ['month', 'pack5'].includes(req.body.plan) ? req.body.plan : 'lot';
     const hash = sha(canon(event, date, organizer, names));
     const root = lang === 'fr' ? '/fr' : '/';
     const p = new URLSearchParams();
@@ -114,6 +131,7 @@ app.post('/api/checkout', async (req, res) => {
     p.set('metadata[hash]', hash);
     p.set('metadata[count]', String(names.length));
     p.set('metadata[lang]', lang);
+    p.set('metadata[src]', clean(req.body.src, 60));
     p.set('consent_collection[terms_of_service]', 'required');
     p.set('custom_text[terms_of_service_acceptance][message]', `I agree to the [terms of sale](${base}/terms) and request immediate delivery. / J'accepte les [CGV](${base}/terms) et demande la livraison immediate.`);
     if (plan === 'month') {
@@ -123,6 +141,12 @@ app.post('/api/checkout', async (req, res) => {
       p.set('line_items[0][price_data][unit_amount]', '1900');
       p.set('line_items[0][price_data][recurring][interval]', 'month');
       p.set('line_items[0][price_data][product_data][name]', 'Certificats d\'evenement, illimite, 19 EUR/mois / Unlimited event certificates');
+    } else if (plan === 'pack5') {
+      p.set('mode', 'payment');
+      p.set('line_items[0][quantity]', '1');
+      p.set('line_items[0][price_data][currency]', 'eur');
+      p.set('line_items[0][price_data][unit_amount]', '4900');
+      p.set('line_items[0][price_data][product_data][name]', 'Pack 5 lots de certificats PDF (jusqu\'a 200 chacun), 49 EUR / Pack of 5 certificate batches (up to 200 each)');
     } else {
       p.set('mode', 'payment');
       p.set('line_items[0][quantity]', '1');
@@ -132,8 +156,15 @@ app.post('/api/checkout', async (req, res) => {
     }
     const r = await stripePost('/v1/checkout/sessions', p);
     if (!r.ok || !r.json.url) throw new Error('Checkout is unavailable.');
+    ev('checkout', req, {plan, n: names.length, lang});
     res.json({url: r.json.url});
   } catch (e) { res.status(503).json({error: e.message}); }
+});
+
+app.post('/api/ev', (req, res) => {
+  const e = req.body?.e === 'csv_import' ? 'csv_import' : null;
+  if (e) ev(e, req, {n: Math.min(Number(req.body.n) || 0, 100000), lang: req.body.lang === 'fr' ? 'fr' : 'en'});
+  res.status(204).end();
 });
 
 app.post('/api/download', async (req, res) => {
@@ -144,15 +175,26 @@ app.post('/api/download', async (req, res) => {
     const hash = sha(canon(event, date, organizer, names));
     const r = await stripeGet(`/v1/checkout/sessions/${id}`);
     const s = r.json;
-    if (!r.ok || s.metadata?.project !== 'certificats' || s.metadata?.hash !== hash) return res.status(403).json({error: 'Payment not verified for this list.'});
+    if (!r.ok || s.metadata?.project !== 'certificats') return res.status(403).json({error: 'Payment not verified.'});
+    let left = '';
     if (s.metadata.plan === 'lot') {
-      if (s.payment_status !== 'paid' || s.status !== 'complete' || s.amount_total !== 1900 || s.currency !== 'eur') return res.status(403).json({error: 'Payment not verified for this list.'});
+      if (s.metadata.hash !== hash || s.payment_status !== 'paid' || s.status !== 'complete' || s.amount_total !== 1900 || s.currency !== 'eur') return res.status(403).json({error: 'Payment not verified for this list.'});
+    } else if (s.metadata.plan === 'pack5') {
+      if (s.payment_status !== 'paid' || s.status !== 'complete' || s.amount_total !== 4900 || s.currency !== 'eur') return res.status(403).json({error: 'Payment not verified.'});
+      const packs = loadPacks(); const used = packs[id] || [];
+      if (!used.includes(hash)) {
+        if (used.length >= PACK_LOTS) return res.status(403).json({error: lang === 'fr' ? 'Les 5 lots du pack sont utilises.' : 'All 5 batches of this pack are used.'});
+        used.push(hash); packs[id] = used; savePacks(packs);
+      }
+      left = String(PACK_LOTS - used.length);
     } else {
       if (s.mode !== 'subscription' || !s.subscription) return res.status(403).json({error: 'Subscription not verified.'});
       const sub = await stripeGet(`/v1/subscriptions/${s.subscription}`);
       if (!sub.ok || !['active', 'trialing'].includes(sub.json.status)) return res.status(403).json({error: 'Subscription not active.'});
     }
     const zip = await buildZip(event, date, organizer, names, lang);
+    ev('download', req, {plan: s.metadata.plan, n: names.length, lang});
+    if (left) res.set('X-Pack-Left', left);
     res.set({'Content-Type': 'application/zip', 'Content-Disposition': 'attachment; filename="certificats.zip"', 'Cache-Control': 'no-store'}).send(zip);
   } catch (e) { res.status(400).json({error: e.message}); }
 });
@@ -166,38 +208,52 @@ const form = lang => {
     date: fr ? 'Date (ex. 12 juin 2027)' : 'Date (e.g. 12 June 2027)',
     org: fr ? 'Organisateur (signature)' : 'Organizer (signature)',
     names: fr ? 'Participants, un nom par ligne (jusqu\'a 200)' : 'Attendees, one name per line (up to 200)',
-    preview: fr ? 'Apercu gratuit (3 certificats filigranes)' : 'Free preview (3 watermarked certificates)',
+    preview: fr ? 'Echantillon gratuit (10 certificats filigranes)' : 'Free sample (10 watermarked certificates)',
+    pack: fr ? 'Pack 5 lots, 49 EUR' : 'Pack of 5 batches, 49 EUR',
+    usepack: fr ? 'Utiliser un lot de mon pack' : 'Use a batch from my pack',
+    csv: fr ? 'Importer un CSV ou Excel exporte en CSV (1re colonne = nom)' : 'Import a CSV (first column = name)',
     lot: fr ? 'Acheter le lot, 19 EUR' : 'Buy the batch, 19 EUR',
     month: fr ? 'Illimite, 19 EUR/mois' : 'Unlimited, 19 EUR/month',
     ph: fr ? 'Marie Dupont\nJean Martin\n...' : 'Jane Doe\nJohn Smith\n...'
   };
-  return `<div class="card"><label>${t.event}</label><input id="event" maxlength="120" value="${fr ? 'Seminaire annuel 2027' : 'Annual seminar 2027'}"><label>${t.date}</label><input id="date" maxlength="40" value="12/12/2026"><label>${t.org}</label><input id="organizer" maxlength="80" value="${fr ? 'Association Horizon' : 'Horizon Association'}"><label>${t.names}</label><textarea id="names" placeholder="${esc(t.ph)}">Jane Doe
+  return `<div class="card"><label>${t.event}</label><input id="event" maxlength="120" value="${fr ? 'Seminaire annuel 2027' : 'Annual seminar 2027'}"><label>${t.date}</label><input id="date" maxlength="40" value="12/12/2026"><label>${t.org}</label><input id="organizer" maxlength="80" value="${fr ? 'Association Horizon' : 'Horizon Association'}"><label>${t.csv}</label><input type="file" id="csv" accept=".csv,.txt,text/csv,text/plain"><label>${t.names}</label><textarea id="names" placeholder="${esc(t.ph)}">Jane Doe
 John Smith
-Marie Dupont</textarea><div class="err" id="err"></div><div><button class="ghost" id="bprev">${t.preview}</button> <button class="gold" id="blot">${t.lot}</button> <button id="bmonth">${t.month}</button></div><p class="note">${fr ? 'Apercu gratuit en PDF filigrane (3 premiers noms). Achat : ZIP de tous les certificats PDF, telecharge immediatement apres paiement Stripe. Lot : jusqu\'a 200 certificats pour 19 EUR. Illimite : 19 EUR par mois, resiliable a tout moment.' : 'Free watermarked PDF preview (first 3 names). Purchase: ZIP of all certificate PDFs, downloaded immediately after Stripe payment. Batch: up to 200 certificates for 19 EUR. Unlimited: 19 EUR per month, cancel anytime.'}</p></div>
+Marie Dupont</textarea><div class="err" id="err"></div><div><button class="ghost" id="bprev">${t.preview}</button> <button class="gold" id="blot">${t.lot}</button> <button class="gold" id="bpack">${t.pack}</button> <button id="bmonth">${t.month}</button> <button class="gold" id="buse" hidden>${t.usepack}</button></div><p class="note" id="packinfo"></p><p class="note">${fr ? 'Echantillon gratuit : jusqu\'a 10 certificats PDF filigranes, sans compte ni paiement. Achat : ZIP de tous les certificats PDF sans filigrane, telecharge immediatement apres paiement Stripe. Lot : jusqu\'a 200 certificats pour 19 EUR. Pack : 5 lots (5 evenements ou 5 listes) pour 49 EUR, a utiliser depuis ce navigateur. Illimite : 19 EUR par mois, resiliable a tout moment.' : 'Free sample: up to 10 watermarked PDF certificates, no account, no payment. Purchase: ZIP of all certificate PDFs without watermark, downloaded immediately after Stripe payment. Batch: up to 200 certificates for 19 EUR. Pack: 5 batches (5 events or 5 lists) for 49 EUR, used from this browser. Unlimited: 19 EUR per month, cancel anytime.'}</p></div>
 <script>
 const \$ = id => document.getElementById(id);
-async function payload(plan){ return {lang:'${lang}', event:\$('event').value, date:\$('date').value, organizer:\$('organizer').value, names:\$('names').value, plan}; }
-\$('bprev').onclick = async () => { \$('err').textContent=''; const r = await fetch('/api/preview',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(await payload())}); if(!r.ok){\$('err').textContent=(await r.json()).error;return;} const b=await r.blob(); const a=document.createElement('a'); a.href=URL.createObjectURL(b); a.target='_blank'; a.click(); };
-async function buy(plan){ \$('err').textContent=''; const r = await fetch('/api/checkout',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(await payload(plan))}); const j=await r.json(); if(!r.ok||!j.url){\$('err').textContent=j.error;return;} location.href=j.url; }
-\$('blot').onclick=()=>buy('lot'); \$('bmonth').onclick=()=>buy('month');
+const F = ['event','date','organizer','names'];
+const src = new URLSearchParams(location.search).get('src') || sessionStorage.getItem('cm_src') || '';
+if (src) sessionStorage.setItem('cm_src', src);
+try { const saved = JSON.parse(localStorage.getItem('cm_form') || 'null'); if (saved) F.forEach(k => { if (saved[k] != null) \$(k).value = saved[k]; }); } catch (e) {}
+const save = () => localStorage.setItem('cm_form', JSON.stringify(Object.fromEntries(F.map(k => [k, \$(k).value]))));
+F.forEach(k => \$(k).addEventListener('input', save));
+async function payload(plan){ return {lang:'${lang}', event:\$('event').value, date:\$('date').value, organizer:\$('organizer').value, names:\$('names').value, plan, src}; }
+\$('csv').onchange = async () => { const f = \$('csv').files[0]; if (!f) return; const txt = await f.text(); let rows = txt.split(/\\r?\\n/).map(l => l.split(/[;,\\t]/)[0].replace(/^["']|["']$/g, '').trim()).filter(Boolean); if (rows.length && /^(nom|name|names|participant|participants|full ?name|nom complet|prenom nom)$/i.test(rows[0])) rows.shift(); rows = rows.slice(0, 200); \$('names').value = rows.join('\\n'); save(); fetch('/api/ev',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({e:'csv_import', n:rows.length, lang:'${lang}', src})}); };
+\$('bprev').onclick = async () => { \$('err').textContent=''; save(); const r = await fetch('/api/preview',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(await payload())}); if(!r.ok){\$('err').textContent=(await r.json()).error;return;} const b=await r.blob(); const a=document.createElement('a'); a.href=URL.createObjectURL(b); a.target='_blank'; a.click(); };
+async function buy(plan){ \$('err').textContent=''; save(); const r = await fetch('/api/checkout',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(await payload(plan))}); const j=await r.json(); if(!r.ok||!j.url){\$('err').textContent=j.error;return;} location.href=j.url; }
+\$('blot').onclick=()=>buy('lot'); \$('bpack').onclick=()=>buy('pack5'); \$('bmonth').onclick=()=>buy('month');
+function showPack(){ const id = localStorage.getItem('cm_pack'), left = localStorage.getItem('cm_pack_left'); if (id && left !== '0') { \$('buse').hidden = false; \$('packinfo').textContent = ('${lang}'==='fr' ? 'Pack actif, lots restants : ' : 'Active pack, batches left: ') + (left || '5') + ' (' + id.slice(-8) + ')'; } else { \$('buse').hidden = true; \$('packinfo').textContent = ''; } }
+async function download(id){ save(); const r=await fetch('/api/download',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(Object.assign(await payload(),{session_id:id}))}); if(!r.ok){\$('err').textContent=(await r.json()).error;return;} const left=r.headers.get('X-Pack-Left'); if(left!==null){ localStorage.setItem('cm_pack', id); localStorage.setItem('cm_pack_left', left); } const b=await r.blob(); const a=document.createElement('a'); a.href=URL.createObjectURL(b); a.download='certificats.zip'; a.click(); showPack(); }
+\$('buse').onclick=()=>{ \$('err').textContent=''; download(localStorage.getItem('cm_pack')); };
+showPack();
 const q=new URLSearchParams(location.search);
-if(q.get('session_id')){ (async()=>{ const r=await fetch('/api/download',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(Object.assign(await payload(),{session_id:q.get('session_id')}))}); if(!r.ok){\$('err').textContent=(await r.json()).error;return;} const b=await r.blob(); const a=document.createElement('a'); a.href=URL.createObjectURL(b); a.download='certificats.zip'; a.click(); history.replaceState(null,'',location.pathname); })(); }
+if(q.get('session_id')){ download(q.get('session_id')).then(()=>history.replaceState(null,'',location.pathname)); }
 </script>`;
 };
 
-app.get('/', (req, res) => res.send(shell('en', 'Event certificates in 5 minutes, no account, no subscription', `
+app.get('/', (req, res) => (ev('visit', req, {lang: 'en'}), res.send(shell('en', 'Event certificates in 5 minutes, no account, no subscription', `
 <h1>Event certificates in 5 minutes</h1>
-<p class="lead">Paste your attendee list, get a ZIP of ready-to-print PDF certificates. No account, no subscription. Free watermarked preview on your first 3 names.</p>
-<ul class="steps"><li>Fill in the event, date, organizer and names (one per line, up to 200).</li><li>Open the free preview to check the design.</li><li>Pay once (19 EUR, batch up to 200) or 19 EUR/month unlimited, and download the ZIP instantly.</li></ul>
-<div class="prices"><div class="price"><b>19 EUR</b> one-time<small>Batch of up to 200 certificates, delivered as a ZIP of PDFs.</small></div><div class="price"><b>19 EUR / month</b><small>Unlimited certificates while your subscription is active. Cancel anytime.</small></div></div>
-${form('en')}`)));
+<p class="lead">Paste your attendee list, get a ZIP of ready-to-print PDF certificates. No account, no subscription. Free watermarked sample of up to 10 certificates, no payment.</p>
+<ul class="steps"><li>Fill in the event, date, organizer and names (one per line, up to 200).</li><li>Import a CSV or paste names, then open the free sample (10 watermarked certificates).</li><li>Pay once (19 EUR, batch up to 200), take a pack of 5 batches for 49 EUR, or 19 EUR/month unlimited, and download the ZIP instantly.</li></ul>
+<div class="prices"><div class="price"><b>19 EUR</b> one-time<small>Batch of up to 200 certificates, delivered as a ZIP of PDFs.</small></div><div class="price"><b>49 EUR</b> pack of 5<small>5 batches of up to 200 certificates each, for 5 events or training sessions.</small></div><div class="price"><b>19 EUR / month</b><small>Unlimited certificates while your subscription is active. Cancel anytime.</small></div></div>
+${form('en')}`))));
 
-app.get('/fr', (req, res) => res.send(shell('fr', 'Certificats d\'evenement en 5 minutes, sans compte ni abonnement', `
+app.get('/fr', (req, res) => (ev('visit', req, {lang: 'fr'}), res.send(shell('fr', 'Certificats d\'evenement en 5 minutes, sans compte ni abonnement', `
 <h1>Certificats d'evenement en 5 minutes</h1>
-<p class="lead">Collez votre liste de participants, recevez un ZIP de certificats PDF prets a imprimer. Sans compte, sans abonnement. Apercu gratuit filigrane sur vos 3 premiers noms.</p>
-<ul class="steps"><li>Renseignez l'evenement, la date, l'organisateur et les noms (un par ligne, jusqu'a 200).</li><li>Ouvrez l'aperçu gratuit pour verifier le rendu.</li><li>Payez une fois (19 EUR, lot jusqu'a 200) ou 19 EUR/mois en illimite, et telechargez le ZIP instantanement.</li></ul>
-<div class="prices"><div class="price"><b>19 EUR</b> en une fois<small>Lot de jusqu'a 200 certificats, livre sous forme de ZIP de PDF.</small></div><div class="price"><b>19 EUR / mois</b><small>Certificats illimites tant que l'abonnement est actif. Resiliation a tout moment.</small></div></div>
-${form('fr')}`)));
+<p class="lead">Collez votre liste de participants, recevez un ZIP de certificats PDF prets a imprimer. Sans compte, sans abonnement. Echantillon gratuit de 10 certificats filigranes, sans paiement.</p>
+<ul class="steps"><li>Renseignez l'evenement, la date, l'organisateur et les noms (un par ligne, jusqu'a 200).</li><li>Importez un CSV ou collez les noms, puis ouvrez l'echantillon gratuit (10 certificats filigranes).</li><li>Payez une fois (19 EUR, lot jusqu'a 200), prenez un pack de 5 lots a 49 EUR, ou 19 EUR/mois en illimite, et telechargez le ZIP instantanement.</li></ul>
+<div class="prices"><div class="price"><b>19 EUR</b> en une fois<small>Lot de jusqu'a 200 certificats, livre sous forme de ZIP de PDF.</small></div><div class="price"><b>49 EUR</b> pack de 5<small>5 lots de jusqu'a 200 certificats, pour 5 evenements ou 5 sessions de formation.</small></div><div class="price"><b>19 EUR / mois</b><small>Certificats illimites tant que l'abonnement est actif. Resiliation a tout moment.</small></div></div>
+${form('fr')}`))));
 
 const legalBody = `<h1>Mentions legales / Legal notice</h1>
 <p><b>FR.</b> Editeur : Eric LEROY, entrepreneur individuel, 18bis rue Bricka, 06160 Juan-les-Pins, France. SIRET 504 527 763 00024 ; SIREN 504 527 763. TVA non applicable, art. 293 B CGI. Directeur de la publication : Eric LEROY. Telephone : +33 6 79 04 78 65. Courriel : ads.ericgerard@gmail.com. Hebergement : Contabo GmbH, Aschauer Straße 32a, 81549 Munich, Allemagne.</p>
@@ -208,8 +264,8 @@ const legalBody = `<h1>Mentions legales / Legal notice</h1>
 app.get('/legal', (req, res) => res.send(shell('en', 'Legal notice', legalBody)));
 
 const termsBody = `<h1>CGV / Terms of sale</h1>
-<p><b>FR.</b> Certificats Minute est exploite par Eric LEROY (voir <a href="/legal">mentions legales</a>). Offre 1 : lot de jusqu'a 200 certificats PDF pour 19 EUR, paiement unique, livraison immediate d'un fichier ZIP apres confirmation Stripe. Offre 2 : 19 EUR par mois, certificats illimites tant que l'abonnement est actif, resiliable a tout moment depuis le portail Stripe. Aucun compte requis. Les certificats sont generes a partir des informations fournies par l'acheteur, qui s'engage a disposer des droits sur les noms et contenus utilises. Droit de retractation : le telechargement immediat vaut demande d'execution immediate ; les demandes de remboursement sont traitees manuellement via la page de contact Stripe ou par courriel. Droit francais applicable, sous reserve des protections imperatives du consommateur.</p>
-<p><b>EN.</b> Certificats Minute is operated by Eric LEROY (see <a href="/legal">legal notice</a>). Offer 1: batch of up to 200 PDF certificates for 19 EUR, one-time payment, immediate delivery of a ZIP file after Stripe confirms payment. Offer 2: 19 EUR per month, unlimited certificates while the subscription is active, cancel anytime from the Stripe portal. No account required. Certificates are generated from the information provided by the buyer, who undertakes to hold the rights to the names and content used. Withdrawal right: immediate download constitutes a request for immediate execution; refund requests are handled manually via the Stripe receipt page or by email. French law applies, subject to mandatory consumer protections.</p>`;
+<p><b>FR.</b> Certificats Minute est exploite par Eric LEROY (voir <a href="/legal">mentions legales</a>). Offre 1 : lot de jusqu'a 200 certificats PDF pour 19 EUR, paiement unique, livraison immediate d'un fichier ZIP apres confirmation Stripe. Offre 2 : pack de 5 lots (jusqu'a 200 certificats chacun) pour 49 EUR, paiement unique, chaque lot est consomme au premier telechargement d'une nouvelle liste depuis le navigateur ayant paye. Offre 3 : 19 EUR par mois, certificats illimites tant que l'abonnement est actif, resiliable a tout moment depuis le portail Stripe. Aucun compte requis. Les certificats sont generes a partir des informations fournies par l'acheteur, qui s'engage a disposer des droits sur les noms et contenus utilises. Droit de retractation : le telechargement immediat vaut demande d'execution immediate ; les demandes de remboursement sont traitees manuellement via la page de contact Stripe ou par courriel. Droit francais applicable, sous reserve des protections imperatives du consommateur.</p>
+<p><b>EN.</b> Certificats Minute is operated by Eric LEROY (see <a href="/legal">legal notice</a>). Offer 1: batch of up to 200 PDF certificates for 19 EUR, one-time payment, immediate delivery of a ZIP file after Stripe confirms payment. Offer 2: pack of 5 batches (up to 200 certificates each) for 49 EUR, one-time payment, each batch is used at the first download of a new list from the browser that paid. Offer 3: 19 EUR per month, unlimited certificates while the subscription is active, cancel anytime from the Stripe portal. No account required. Certificates are generated from the information provided by the buyer, who undertakes to hold the rights to the names and content used. Withdrawal right: immediate download constitutes a request for immediate execution; refund requests are handled manually via the Stripe receipt page or by email. French law applies, subject to mandatory consumer protections.</p>`;
 app.get('/terms', (req, res) => res.send(shell('en', 'Terms of sale', termsBody)));
 
 app.get('/sitemap.xml', (req, res) => res.type('application/xml').send(`<?xml version="1.0" encoding="UTF-8"?><urlset xmlns="http://www.sitemaps.org/schemas/sitemap/0.9"><url><loc>${base}/</loc></url><url><loc>${base}/fr</loc></url><url><loc>${base}/legal</loc></url><url><loc>${base}/terms</loc></url></urlset>`));
