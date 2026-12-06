@@ -246,6 +246,7 @@ app.get('/', (req, res) => (ev('visit', req, {lang: 'en'}), res.send(shell('en',
 <p class="lead">Paste your attendee list, get a ZIP of ready-to-print PDF certificates. No account, no subscription. Free watermarked sample of up to 10 certificates, no payment.</p>
 <ul class="steps"><li>Fill in the event, date, organizer and names (one per line, up to 200).</li><li>Import a CSV or paste names, then open the free sample (10 watermarked certificates).</li><li>Pay once (19 EUR, batch up to 200), take a pack of 5 batches for 49 EUR, or 19 EUR/month unlimited, and download the ZIP instantly.</li></ul>
 <div class="prices"><div class="price"><b>19 EUR</b> one-time<small>Batch of up to 200 certificates, delivered as a ZIP of PDFs.</small></div><div class="price"><b>49 EUR</b> pack of 5<small>5 batches of up to 200 certificates each, for 5 events or training sessions.</small></div><div class="price"><b>19 EUR / month</b><small>Unlimited certificates while your subscription is active. Cancel anytime.</small></div></div>
+<p class="note"><b>Automatic PDF invoice</b> with every payment. For training organizations (Qualiopi certification in France): OPCO funding or payment by purchase order available on request, same price.</p>
 ${form('en')}`))));
 
 app.get('/fr', (req, res) => (ev('visit', req, {lang: 'fr'}), res.send(shell('fr', 'Certificats d\'evenement en 5 minutes, sans compte ni abonnement', `
@@ -253,6 +254,7 @@ app.get('/fr', (req, res) => (ev('visit', req, {lang: 'fr'}), res.send(shell('fr
 <p class="lead">Collez votre liste de participants, recevez un ZIP de certificats PDF prets a imprimer. Sans compte, sans abonnement. Echantillon gratuit de 10 certificats filigranes, sans paiement.</p>
 <ul class="steps"><li>Renseignez l'evenement, la date, l'organisateur et les noms (un par ligne, jusqu'a 200).</li><li>Importez un CSV ou collez les noms, puis ouvrez l'echantillon gratuit (10 certificats filigranes).</li><li>Payez une fois (19 EUR, lot jusqu'a 200), prenez un pack de 5 lots a 49 EUR, ou 19 EUR/mois en illimite, et telechargez le ZIP instantanement.</li></ul>
 <div class="prices"><div class="price"><b>19 EUR</b> en une fois<small>Lot de jusqu'a 200 certificats, livre sous forme de ZIP de PDF.</small></div><div class="price"><b>49 EUR</b> pack de 5<small>5 lots de jusqu'a 200 certificats, pour 5 evenements ou 5 sessions de formation.</small></div><div class="price"><b>19 EUR / mois</b><small>Certificats illimites tant que l'abonnement est actif. Resiliation a tout moment.</small></div></div>
+<p class="note"><b>Facture PDF automatique</b> jointe a chaque paiement. Organismes de formation (Qualiopi) : paiement OPCO / bon de commande sur demande, au meme prix.</p>
 ${form('fr')}`))));
 
 const legalBody = `<h1>Mentions legales / Legal notice</h1>
