@@ -31,13 +31,17 @@ app.use(express.static('public'));
 const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const sha = s => crypto.createHash('sha256').update(s).digest('hex');
 const clean = (v, n) => String(v || '').replace(/[<>]/g, '').trim().slice(0, n || 120);
-const parseNames = (t, lang) => {
-  const arr = String(t || '').split(/[\n;]+/).map(s => s.split(',')[0].trim()).filter(Boolean);
-  const uniq = [...new Set(arr)];
-  if (uniq.length > MAX_NAMES) throw new Error(lang === 'fr' ? 'Maximum 200 participants par lot. Repartissez la liste en plusieurs lots.' : 'Maximum 200 attendees per batch. Split the list into multiple batches.');
-  if (!uniq.length) throw new Error('Add at least one name.');
-  if (uniq.some(n => n.length > 60)) throw new Error('Names are limited to 60 characters.');
-  return uniq;
+// 10/12 : les homonymes sont conserves (un certificat par ligne). Les sessions payees avant ce
+// correctif portent un hash calcule sur la liste dedupliquee (pas de metadata hv) : on le recalcule
+// pour qu'une ancienne session reste livrable.
+const splitNames = t => String(t || '').split(/[\n;]+/).map(s => s.split(',')[0].trim()).filter(Boolean);
+const parseNames = (t, lang, legacyOk) => {
+  const all = splitNames(t);
+  const uniq = [...new Set(all)];
+  if (all.length > MAX_NAMES && !(legacyOk && uniq.length <= MAX_NAMES)) throw new Error(lang === 'fr' ? 'Maximum 200 participants par lot. Repartissez la liste en plusieurs lots.' : 'Maximum 200 attendees per batch. Split the list into multiple batches.');
+  if (!all.length) throw new Error('Add at least one name.');
+  if (all.some(n => n.length > 60)) throw new Error('Names are limited to 60 characters.');
+  return all;
 };
 const canon = (event, date, organizer, names) => JSON.stringify({event, date, organizer, names});
 
@@ -94,11 +98,11 @@ const stripeGet = async path => {
   return {ok: r.ok, json: await r.json()};
 };
 
-const getPayload = req => {
+const getPayload = (req, legacyOk) => {
   const lang = req.body.lang === 'fr' ? 'fr' : 'en';
   const event = clean(req.body.event, 120), date = clean(req.body.date, 40), organizer = clean(req.body.organizer, 80);
   if (!event) throw new Error(lang === 'fr' ? 'Indiquez le nom de l\'evenement.' : 'Enter the event name.');
-  const names = parseNames(req.body.names, lang);
+  const names = parseNames(req.body.names, lang, legacyOk);
   return {lang, event, date, organizer, names};
 };
 
@@ -142,6 +146,7 @@ app.post('/api/checkout', async (req, res) => {
     p.set('metadata[project]', 'certificats');
     p.set('metadata[plan]', plan);
     p.set('metadata[hash]', hash);
+    p.set('metadata[hv]', '2');
     p.set('metadata[count]', String(names.length));
     p.set('metadata[lang]', lang);
     p.set('metadata[src]', clean(req.body.src, 60));
@@ -186,15 +191,24 @@ app.post('/api/download', async (req, res) => {
   try {
     const id = String(req.body.session_id || '');
     if (!/^cs_(live|test)_[a-zA-Z0-9]+$/.test(id) || !key) return res.status(403).json({error: 'Payment not verified.'});
-    const {lang, event, date, organizer, names} = getPayload(req);
-    await validatePrintable({lang, event, date, organizer, names});
-    const hash = sha(canon(event, date, organizer, names));
+    const payload = getPayload(req, true);
+    const {lang, event, date, organizer} = payload;
+    let names = payload.names;
+    await validatePrintable(payload);
+    const uniq = [...new Set(names)];
+    const hash = sha(canon(event, date, organizer, names)), legacy = sha(canon(event, date, organizer, uniq));
     const r = await stripeGet(`/v1/checkout/sessions/${id}`);
     const s = r.json;
     if (!r.ok || s.metadata?.project !== 'certificats') return res.status(403).json({error: 'Payment not verified.'});
+    const v2 = s.metadata.hv === '2';
+    // Liste de plus de 200 lignes toleree seulement pour une ancienne session de lot reglee sur la liste dedupliquee.
+    if (names.length > MAX_NAMES) {
+      if (v2 || s.metadata.plan !== 'lot' || s.metadata.hash !== legacy) return res.status(400).json({error: lang === 'fr' ? 'Maximum 200 participants par lot. Repartissez la liste en plusieurs lots.' : 'Maximum 200 attendees per batch. Split the list into multiple batches.'});
+      names = uniq;
+    }
     let left = '';
     if (s.metadata.plan === 'lot') {
-      if (s.metadata.hash !== hash || s.payment_status !== 'paid' || s.status !== 'complete' || s.amount_total !== 1900 || s.currency !== 'eur') return res.status(403).json({error: 'Payment not verified for this list.'});
+      if (s.metadata.hash !== (v2 ? hash : legacy) || s.payment_status !== 'paid' || s.status !== 'complete' || s.amount_total !== 1900 || s.currency !== 'eur') return res.status(403).json({error: 'Payment not verified for this list.'});
     } else if (s.metadata.plan === 'pack5') {
       if (s.payment_status !== 'paid' || s.status !== 'complete' || s.amount_total !== 4900 || s.currency !== 'eur') return res.status(403).json({error: 'Payment not verified.'});
     } else {
@@ -205,9 +219,10 @@ app.post('/api/download', async (req, res) => {
     const zip = await buildZip(event, date, organizer, names, lang);
     if (s.metadata.plan === 'pack5') {
       const packs = loadPacks(); const used = packs[id] || [];
-      if (!used.includes(hash)) {
+      // Entrees v2 prefixees "2:" (liste complete) ; entrees sans prefixe = lots consommes avant le 10/12 (liste dedupliquee).
+      if (!used.includes('2:' + hash) && !used.includes(legacy)) {
         if (used.length >= PACK_LOTS) return res.status(403).json({error: lang === 'fr' ? 'Les 5 lots du pack sont utilises.' : 'All 5 batches of this pack are used.'});
-        used.push(hash); packs[id] = used; savePacks(packs);
+        used.push('2:' + hash); packs[id] = used; savePacks(packs);
       }
       left = String(PACK_LOTS - used.length);
     }
