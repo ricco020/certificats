@@ -31,9 +31,10 @@ app.use(express.static('public'));
 const esc = s => String(s).replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
 const sha = s => crypto.createHash('sha256').update(s).digest('hex');
 const clean = (v, n) => String(v || '').replace(/[<>]/g, '').trim().slice(0, n || 120);
-const parseNames = t => {
+const parseNames = (t, lang) => {
   const arr = String(t || '').split(/[\n;]+/).map(s => s.split(',')[0].trim()).filter(Boolean);
-  const uniq = [...new Set(arr)].slice(0, MAX_NAMES);
+  const uniq = [...new Set(arr)];
+  if (uniq.length > MAX_NAMES) throw new Error(lang === 'fr' ? 'Maximum 200 participants par lot. Repartissez la liste en plusieurs lots.' : 'Maximum 200 attendees per batch. Split the list into multiple batches.');
   if (!uniq.length) throw new Error('Add at least one name.');
   if (uniq.some(n => n.length > 60)) throw new Error('Names are limited to 60 characters.');
   return uniq;
@@ -97,7 +98,7 @@ const getPayload = req => {
   const lang = req.body.lang === 'fr' ? 'fr' : 'en';
   const event = clean(req.body.event, 120), date = clean(req.body.date, 40), organizer = clean(req.body.organizer, 80);
   if (!event) throw new Error(lang === 'fr' ? 'Indiquez le nom de l\'evenement.' : 'Enter the event name.');
-  const names = parseNames(req.body.names);
+  const names = parseNames(req.body.names, lang);
   return {lang, event, date, organizer, names};
 };
 
@@ -245,7 +246,7 @@ try { const saved = JSON.parse(localStorage.getItem('cm_form') || 'null'); if (s
 const save = () => localStorage.setItem('cm_form', JSON.stringify(Object.fromEntries(F.map(k => [k, \$(k).value]))));
 F.forEach(k => \$(k).addEventListener('input', save));
 async function payload(plan){ return {lang:'${lang}', event:\$('event').value, date:\$('date').value, organizer:\$('organizer').value, names:\$('names').value, plan, src}; }
-\$('csv').onchange = async () => { const f = \$('csv').files[0]; if (!f) return; const txt = await f.text(); let rows = txt.split(/\\r?\\n/).map(l => l.split(/[;,\\t]/)[0].replace(/^["']|["']$/g, '').trim()).filter(Boolean); if (rows.length && /^(nom|name|names|participant|participants|full ?name|nom complet|prenom nom)$/i.test(rows[0])) rows.shift(); rows = rows.slice(0, 200); \$('names').value = rows.join('\\n'); save(); fetch('/api/ev',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({e:'csv_import', n:rows.length, lang:'${lang}', src})}); };
+\$('csv').onchange = async () => { const f = \$('csv').files[0]; if (!f) return; const txt = await f.text(); let rows = txt.split(/\\r?\\n/).map(l => l.split(/[;,\\t]/)[0].replace(/^["']|["']$/g, '').trim()).filter(Boolean); if (rows.length && /^(nom|name|names|participant|participants|full ?name|nom complet|prenom nom)$/i.test(rows[0])) rows.shift(); \$('names').value = rows.join('\\n'); save(); fetch('/api/ev',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify({e:'csv_import', n:rows.length, lang:'${lang}', src})}); };
 \$('bprev').onclick = async () => { \$('err').textContent=''; save(); const r = await fetch('/api/preview',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(await payload())}); if(!r.ok){\$('err').textContent=(await r.json()).error;return;} const b=await r.blob(); const a=document.createElement('a'); a.href=URL.createObjectURL(b); a.target='_blank'; a.click(); };
 async function buy(plan){ \$('err').textContent=''; save(); const r = await fetch('/api/checkout',{method:'POST',headers:{'Content-Type':'application/json'},body:JSON.stringify(await payload(plan))}); const j=await r.json(); if(!r.ok||!j.url){\$('err').textContent=j.error;return;} location.href=j.url; }
 \$('blot').onclick=()=>buy('lot'); \$('bpack').onclick=()=>buy('pack5'); \$('bmonth').onclick=()=>buy('month');
