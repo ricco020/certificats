@@ -75,11 +75,11 @@ async function certPage(doc, {event, date, organizer, name, watermark, lang}) {
 
 export async function buildZip(event, date, organizer, names, lang) {
   const zip = new JSZip();
-  for (const name of names) {
+  for (const [index, name] of names.entries()) {
     const doc = await PDFDocument.create();
     await certPage(doc, {event, date, organizer, name, watermark: false, lang});
     const safe = name.toLowerCase().normalize('NFD').replace(/[̀-ͯ]/g, '').replace(/[^a-z0-9]+/g, '-').replace(/^-|-$/g, '').slice(0, 40) || 'certificat';
-    zip.file(`certificat-${safe}.pdf`, Buffer.from(await doc.save()));
+    zip.file(`certificat-${String(index + 1).padStart(3, '0')}-${safe}.pdf`, Buffer.from(await doc.save()));
   }
   return zip.generateAsync({type: 'nodebuffer', compression: 'DEFLATE'});
 }
@@ -101,9 +101,20 @@ const getPayload = req => {
   return {lang, event, date, organizer, names};
 };
 
+async function validatePrintable({lang, event, date, organizer, names}) {
+  const doc = await PDFDocument.create();
+  const fonts = await Promise.all([doc.embedFont(StandardFonts.Helvetica), doc.embedFont(StandardFonts.HelveticaBold)]);
+  try {
+    for (const text of [event, date, organizer, ...names]) for (const font of fonts) font.encodeText(text);
+  } catch {
+    throw new Error(lang === 'fr' ? 'Certains caracteres ne sont pas pris en charge dans les PDF. Modifiez le texte avant de payer.' : 'Some characters are not supported in PDF certificates. Please change the text before paying.');
+  }
+}
+
 app.post('/api/preview', async (req, res) => {
   try {
     const {lang, event, date, organizer, names} = getPayload(req);
+    await validatePrintable({lang, event, date, organizer, names});
     const doc = await PDFDocument.create();
     for (const name of names.slice(0, SAMPLE)) {
       const one = await PDFDocument.create();
@@ -120,6 +131,7 @@ app.post('/api/checkout', async (req, res) => {
   try {
     if (process.env.ENABLE_CHECKOUT !== '1' || !key) throw new Error('Checkout is unavailable.');
     const {lang, event, date, organizer, names} = getPayload(req);
+    await validatePrintable({lang, event, date, organizer, names});
     const plan = ['month', 'pack5'].includes(req.body.plan) ? req.body.plan : 'lot';
     const hash = sha(canon(event, date, organizer, names));
     const root = lang === 'fr' ? '/fr' : '/';
@@ -174,6 +186,7 @@ app.post('/api/download', async (req, res) => {
     const id = String(req.body.session_id || '');
     if (!/^cs_(live|test)_[a-zA-Z0-9]+$/.test(id) || !key) return res.status(403).json({error: 'Payment not verified.'});
     const {lang, event, date, organizer, names} = getPayload(req);
+    await validatePrintable({lang, event, date, organizer, names});
     const hash = sha(canon(event, date, organizer, names));
     const r = await stripeGet(`/v1/checkout/sessions/${id}`);
     const s = r.json;
@@ -183,18 +196,20 @@ app.post('/api/download', async (req, res) => {
       if (s.metadata.hash !== hash || s.payment_status !== 'paid' || s.status !== 'complete' || s.amount_total !== 1900 || s.currency !== 'eur') return res.status(403).json({error: 'Payment not verified for this list.'});
     } else if (s.metadata.plan === 'pack5') {
       if (s.payment_status !== 'paid' || s.status !== 'complete' || s.amount_total !== 4900 || s.currency !== 'eur') return res.status(403).json({error: 'Payment not verified.'});
-      const packs = loadPacks(); const used = packs[id] || [];
-      if (!used.includes(hash)) {
-        if (used.length >= PACK_LOTS) return res.status(403).json({error: lang === 'fr' ? 'Les 5 lots du pack sont utilises.' : 'All 5 batches of this pack are used.'});
-        used.push(hash); packs[id] = used; savePacks(packs);
-      }
-      left = String(PACK_LOTS - used.length);
     } else {
       if (s.mode !== 'subscription' || !s.subscription) return res.status(403).json({error: 'Subscription not verified.'});
       const sub = await stripeGet(`/v1/subscriptions/${s.subscription}`);
       if (!sub.ok || !['active', 'trialing'].includes(sub.json.status)) return res.status(403).json({error: 'Subscription not active.'});
     }
     const zip = await buildZip(event, date, organizer, names, lang);
+    if (s.metadata.plan === 'pack5') {
+      const packs = loadPacks(); const used = packs[id] || [];
+      if (!used.includes(hash)) {
+        if (used.length >= PACK_LOTS) return res.status(403).json({error: lang === 'fr' ? 'Les 5 lots du pack sont utilises.' : 'All 5 batches of this pack are used.'});
+        used.push(hash); packs[id] = used; savePacks(packs);
+      }
+      left = String(PACK_LOTS - used.length);
+    }
     ev('download', req, {plan: s.metadata.plan, n: names.length, lang});
     if (left) res.set('X-Pack-Left', left);
     res.set({'Content-Type': 'application/zip', 'Content-Disposition': 'attachment; filename="certificats.zip"', 'Cache-Control': 'no-store'}).send(zip);
