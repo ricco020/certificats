@@ -173,7 +173,8 @@ app.post('/api/checkout', async (req, res) => {
       p.set('line_items[0][price_data][product_data][name]', `Lot de ${names.length} certificats PDF (jusqu'a 200), 19 EUR / Batch of ${names.length} PDF certificates (up to 200)`);
     }
     // 07/12 levier wgmanager : moyens de paiement explicites (EUR one-time -> klarna/p24/bancontact/eps/ideal applicables)
-    ['card', 'link', 'klarna', 'p24', 'bancontact', 'eps', 'ideal'].forEach((t, i) => p.set(`payment_method_types[${i}]`, t));
+    // abonnement : klarna/p24/bancontact/eps/ideal refuses par Stripe en mode subscription (503 le 21/12)
+    (plan === 'month' ? ['card', 'link'] : ['card', 'link', 'klarna', 'p24', 'bancontact', 'eps', 'ideal']).forEach((t, i) => p.set(`payment_method_types[${i}]`, t));
     const r = await stripePost('/v1/checkout/sessions', p);
     if (!r.ok || !r.json.url) throw new Error('Checkout is unavailable.');
     ev('checkout', req, {plan, n: names.length, lang});
